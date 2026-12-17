@@ -43,7 +43,9 @@ class MirrorService : Service() {
     private var capturer: ScreenCapturerAndroid? = null
     private var textureHelper: SurfaceTextureHelper? = null
     private var localVideoTrack: VideoTrack? = null
-    private var localFrameCount = 0L
+    @Volatile private var localFrameCount = 0L
+    @Volatile private var lastFrameAtElapsedMs = 0L
+    @Volatile private var lastHeartbeatFrameCount = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -121,9 +123,9 @@ class MirrorService : Service() {
                 LogStore.log("WEBRTC_PEER", "Creating peer connection")
                 peer = factory!!.createPeerConnection(PeerConnection.RTCConfiguration(ice), object : PeerConnection.Observer {
                     override fun onSignalingChange(state: PeerConnection.SignalingState?) { LogStore.log("PC_SIGNALING_STATE", "state=" + state) }
-                    override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) { LogStore.log("ICE_CONNECTION_STATE", "state=" + state) }
+                    override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) { LogStore.log("ICE_CONNECTION_STATE", "state=" + state + ", frames=$localFrameCount, remoteDescriptionSet=$remoteDescriptionSet, elapsedMs=${SystemClock.elapsedRealtime() - serviceStartedAt}") }
                     override fun onStandardizedIceConnectionChange(state: PeerConnection.IceConnectionState?) { LogStore.log("ICE_STANDARD_STATE", "state=" + state) }
-                    override fun onConnectionChange(state: PeerConnection.PeerConnectionState?) { LogStore.log("PEER_CONNECTION_STATE", "state=" + state) }
+                    override fun onConnectionChange(state: PeerConnection.PeerConnectionState?) { LogStore.log("PEER_CONNECTION_STATE", "state=" + state + ", frames=$localFrameCount, remoteDescriptionSet=$remoteDescriptionSet, elapsedMs=${SystemClock.elapsedRealtime() - serviceStartedAt}") }
                     override fun onIceConnectionReceivingChange(receiving: Boolean) { LogStore.log("ICE_RECEIVING", "receiving=" + receiving) }
                     override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) { LogStore.log("ICE_GATHERING_STATE", "state=" + state) }
                     override fun onIceCandidate(candidate: IceCandidate) {
@@ -150,6 +152,7 @@ class MirrorService : Service() {
                 track.addSink(object : VideoSink {
                     override fun onFrame(frame: VideoFrame) {
                         localFrameCount++
+                        lastFrameAtElapsedMs = SystemClock.elapsedRealtime()
                         if (localFrameCount == 1L || localFrameCount % 150L == 0L) {
                             LogStore.log("VIDEO_FRAME", "Local frames=" + localFrameCount + ", size=" + frame.buffer.width + "x" + frame.buffer.height)
                         }
@@ -188,13 +191,16 @@ class MirrorService : Service() {
                                     activePeer.setRemoteDescription(object : SdpObserver {
                                         override fun onSetSuccess() {
                                             remoteDescriptionSet = true
-                                            LogStore.log("SDP_REMOTE_SET_SUCCESS", "Remote answer applied; queued ICE=" + pendingRemoteIce.size)
+                                            LogStore.log("SDP_REMOTE_SET_SUCCESS", "Remote answer applied; queued ICE=" + pendingRemoteIce.size + ", thread=" + Thread.currentThread().name + ", elapsedMs=" + (SystemClock.elapsedRealtime() - serviceStartedAt))
                                             synchronized(pendingRemoteIce) {
-                                                pendingRemoteIce.forEach { val added = peer?.addIceCandidate(it); LogStore.log("ICE_REMOTE_ADD", "Queued candidate accepted=" + added) }
+                                                pendingRemoteIce.forEachIndexed { index, candidate ->
+                                                    val added = peer?.addIceCandidate(candidate)
+                                                    LogStore.log("ICE_REMOTE_ADD", "Queued candidate index=$index accepted=$added, mid=${candidate.sdpMid}, line=${candidate.sdpMLineIndex}")
+                                                }
                                                 pendingRemoteIce.clear()
                                             }
                                         }
-                                        override fun onSetFailure(error: String?) { LogStore.log("SDP_REMOTE_ERROR", "Could not apply remote answer: " + error); stopWithReason("remote-answer-rejected") }
+                                        override fun onSetFailure(error: String?) { LogStore.log("SDP_REMOTE_ERROR", "Could not apply remote answer: " + error + ", thread=" + Thread.currentThread().name + ", elapsedMs=" + (SystemClock.elapsedRealtime() - serviceStartedAt)); stopWithReason("remote-answer-rejected") }
                                         override fun onCreateSuccess(description: SessionDescription?) {}
                                         override fun onCreateFailure(error: String?) {}
                                     }, SessionDescription(SessionDescription.Type.ANSWER, sdp))
@@ -210,7 +216,7 @@ class MirrorService : Service() {
                                     synchronized(pendingRemoteIce) {
                                         if (remoteDescriptionSet) {
                                             val added = peer?.addIceCandidate(candidate)
-                                            LogStore.log("ICE_REMOTE_ADD", "Candidate accepted=" + added)
+                                            LogStore.log("ICE_REMOTE_ADD", "Candidate accepted=" + added + ", mid=${candidate.sdpMid}, line=${candidate.sdpMLineIndex}, thread=" + Thread.currentThread().name)
                                         } else {
                                             pendingRemoteIce.add(candidate)
                                             LogStore.log("ICE_REMOTE_QUEUE", "Queued remote candidate; count=" + pendingRemoteIce.size)
@@ -291,8 +297,13 @@ class MirrorService : Service() {
             try {
                 val queuedIce = synchronized(pendingRemoteIce) { pendingRemoteIce.size }
                 val queuedSignals = synchronized(pendingSignals) { pendingSignals.size }
-                val elapsed = if (serviceStartedAt > 0L) SystemClock.elapsedRealtime() - serviceStartedAt else -1L
-                LogStore.log("SERVICE_HEARTBEAT", "alive=true, pid=${Process.myPid()}, elapsedMs=$elapsed, frames=$localFrameCount, socketOpen=$socketOpen, remoteDescriptionSet=$remoteDescriptionSet, queuedIce=$queuedIce, queuedSignals=$queuedSignals, lastSignal=$lastSignalType, stopReason=$stopReason")
+                val now = SystemClock.elapsedRealtime()
+                val elapsed = if (serviceStartedAt > 0L) now - serviceStartedAt else -1L
+                val framesNow = localFrameCount
+                val frameDelta = framesNow - lastHeartbeatFrameCount
+                lastHeartbeatFrameCount = framesNow
+                val frameAgeMs = if (lastFrameAtElapsedMs > 0L) now - lastFrameAtElapsedMs else -1L
+                LogStore.log("SERVICE_HEARTBEAT", "alive=true, pid=${Process.myPid()}, elapsedMs=$elapsed, frames=$framesNow, frameDelta5s=$frameDelta, lastFrameAgeMs=$frameAgeMs, socketOpen=$socketOpen, remoteDescriptionSet=$remoteDescriptionSet, queuedIce=$queuedIce, queuedSignals=$queuedSignals, lastSignal=$lastSignalType, stopReason=$stopReason")
             } catch (error: Exception) {
                 LogStore.log("HEARTBEAT_ERROR", "Heartbeat diagnostic failed", error)
             }

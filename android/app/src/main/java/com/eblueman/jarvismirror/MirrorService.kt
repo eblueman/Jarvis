@@ -18,6 +18,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import org.json.JSONArray
 import org.webrtc.*
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -113,13 +114,53 @@ class MirrorService : Service() {
                 })
                 LogStore.log("CAPTURE_INIT", "Initializing ScreenCapturerAndroid")
                 capturer!!.initialize(textureHelper, applicationContext, videoSource!!.capturerObserver)
-                LogStore.log("CAPTURE_INIT", "Starting screen capture at 1280x720, 15fps")
-                capturer!!.startCapture(1280, 720, 15)
+                val displayMetrics = android.util.DisplayMetrics()
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay.getRealMetrics(displayMetrics)
+                val screenWidth = displayMetrics.widthPixels.coerceAtLeast(2)
+                val screenHeight = displayMetrics.heightPixels.coerceAtLeast(2)
+                val scale = minOf(1f, 2560f / maxOf(screenWidth, screenHeight).toFloat())
+                val captureWidth = ((screenWidth * scale).toInt() / 2) * 2
+                val captureHeight = ((screenHeight * scale).toInt() / 2) * 2
+                val captureFps = 20
+                LogStore.log("CAPTURE_INIT", "Starting screen capture at ${captureWidth}x${captureHeight}, ${captureFps}fps; sourceDisplay=${screenWidth}x${screenHeight}")
+                capturer!!.startCapture(captureWidth, captureHeight, captureFps)
                 LogStore.log("CAPTURE_INIT", "ScreenCapturerAndroid.startCapture returned successfully")
 
-                val ice = listOf(
-                    PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
-                )
+                val iceJson = intent?.getStringExtra("iceServers")
+                val iceServers = mutableListOf<PeerConnection.IceServer>()
+                if (!iceJson.isNullOrBlank()) {
+                    try {
+                        val configured = JSONArray(iceJson)
+                        for (i in 0 until configured.length()) {
+                            val server = configured.getJSONObject(i)
+                            val username = server.optString("username", "")
+                            val credential = server.optString("credential", "")
+                            val urls = server.opt("urls")
+                            if (urls is JSONArray) {
+                                for (j in 0 until urls.length()) {
+                                    val url = urls.optString(j)
+                                    if (url.isNotBlank()) {
+                                        val builder = PeerConnection.IceServer.builder(url)
+                                        if (username.isNotBlank()) builder.setUsername(username).setPassword(credential)
+                                        iceServers.add(builder.createIceServer())
+                                    }
+                                }
+                            } else if (urls is String && urls.isNotBlank()) {
+                                val builder = PeerConnection.IceServer.builder(urls)
+                                if (username.isNotBlank()) builder.setUsername(username).setPassword(credential)
+                                iceServers.add(builder.createIceServer())
+                            }
+                        }
+                    } catch (error: Exception) {
+                        LogStore.log("ICE_CONFIG_ERROR", "Could not parse ICE server configuration; using STUN fallback", error)
+                    }
+                }
+                if (iceServers.isEmpty()) {
+                    iceServers.add(PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer())
+                    iceServers.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+                }
+                LogStore.log("ICE_CONFIG", "Configured ICE servers=${iceServers.size}, TURN present=${iceServers.any { it.uri.startsWith("turn:", true) || it.uri.startsWith("turns:", true) }}")
                 LogStore.log("WEBRTC_PEER", "Creating peer connection")
                 peer = factory!!.createPeerConnection(PeerConnection.RTCConfiguration(ice), object : PeerConnection.Observer {
                     override fun onSignalingChange(state: PeerConnection.SignalingState?) { LogStore.log("PC_SIGNALING_STATE", "state=" + state) }
@@ -147,7 +188,18 @@ class MirrorService : Service() {
                 val track = factory!!.createVideoTrack("jarvis-screen", videoSource)
                 localVideoTrack = track
                 track.setEnabled(true)
-                peer!!.addTrack(track, listOf("jarvis-screen-stream"))
+                val sender = peer!!.addTrack(track, listOf("jarvis-screen-stream"))
+                try {
+                    val senderParameters = sender.parameters
+                    senderParameters.encodings.forEach { encoding ->
+                        encoding.maxBitrateBps = 6_000_000
+                        encoding.maxFramerate = 20
+                    }
+                    val parametersApplied = sender.setParameters(senderParameters)
+                    LogStore.log("VIDEO_QUALITY", "Sender parameters applied=${parametersApplied}, maxBitrate=6000000bps, maxFramerate=20fps")
+                } catch (qualityError: Exception) {
+                    LogStore.log("VIDEO_QUALITY_WARNING", "Could not apply explicit sender bitrate; using WebRTC defaults", qualityError)
+                }
                 LogStore.log("VIDEO_TRACK", "Local video track created; enabled=" + track.enabled())
                 track.addSink(object : VideoSink {
                     override fun onFrame(frame: VideoFrame) {

@@ -84,11 +84,11 @@ class MirrorService : Service() {
             stopWithReason("invalid-service-intent")
             return START_NOT_STICKY
         }
-        startCaptureAndConnect(permissionData, signalingUrl)
+        startCaptureAndConnect(permissionData, signalingUrl, intent?.getStringExtra("iceServers"))
         return START_NOT_STICKY
     }
 
-    private fun startCaptureAndConnect(permissionData: Intent, signalingUrl: String) {
+    private fun startCaptureAndConnect(permissionData: Intent, signalingUrl: String, iceServersJson: String?) {
         worker.execute {
             try {
                 LogStore.log("CAPTURE_INIT", "Creating EGL context")
@@ -116,7 +116,7 @@ class MirrorService : Service() {
                 capturer!!.initialize(textureHelper, applicationContext, videoSource!!.capturerObserver)
                 val displayMetrics = android.util.DisplayMetrics()
                 @Suppress("DEPRECATION")
-                windowManager.defaultDisplay.getRealMetrics(displayMetrics)
+                (getSystemService(android.content.Context.WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay.getRealMetrics(displayMetrics)
                 val screenWidth = displayMetrics.widthPixels.coerceAtLeast(2)
                 val screenHeight = displayMetrics.heightPixels.coerceAtLeast(2)
                 val scale = minOf(1f, 2560f / maxOf(screenWidth, screenHeight).toFloat())
@@ -127,11 +127,10 @@ class MirrorService : Service() {
                 capturer!!.startCapture(captureWidth, captureHeight, captureFps)
                 LogStore.log("CAPTURE_INIT", "ScreenCapturerAndroid.startCapture returned successfully")
 
-                val iceJson = intent?.getStringExtra("iceServers")
                 val iceServers = mutableListOf<PeerConnection.IceServer>()
-                if (!iceJson.isNullOrBlank()) {
+                if (!iceServersJson.isNullOrBlank()) {
                     try {
-                        val configured = JSONArray(iceJson)
+                        val configured = JSONArray(iceServersJson)
                         for (i in 0 until configured.length()) {
                             val server = configured.getJSONObject(i)
                             val username = server.optString("username", "")
@@ -162,7 +161,7 @@ class MirrorService : Service() {
                 }
                 LogStore.log("ICE_CONFIG", "Configured ICE servers=${iceServers.size}, TURN present=${iceServers.any { it.uri.startsWith("turn:", true) || it.uri.startsWith("turns:", true) }}")
                 LogStore.log("WEBRTC_PEER", "Creating peer connection")
-                peer = factory!!.createPeerConnection(PeerConnection.RTCConfiguration(ice), object : PeerConnection.Observer {
+                peer = factory!!.createPeerConnection(PeerConnection.RTCConfiguration(iceServers), object : PeerConnection.Observer {
                     override fun onSignalingChange(state: PeerConnection.SignalingState?) { LogStore.log("PC_SIGNALING_STATE", "state=" + state) }
                     override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) { LogStore.log("ICE_CONNECTION_STATE", "state=" + state + ", frames=$localFrameCount, remoteDescriptionSet=$remoteDescriptionSet, elapsedMs=${SystemClock.elapsedRealtime() - serviceStartedAt}") }
                     override fun onStandardizedIceConnectionChange(state: PeerConnection.IceConnectionState?) { LogStore.log("ICE_STANDARD_STATE", "state=" + state) }

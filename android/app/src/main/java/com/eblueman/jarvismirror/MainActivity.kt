@@ -70,7 +70,7 @@ class MainActivity : AppCompatActivity() {
         ownerKey = EditText(this).apply {
             hint = "Owner key"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            singleLine = true
+            setSingleLine(true)
         }
         root.addView(ownerKey)
         root.addView(Button(this).apply {

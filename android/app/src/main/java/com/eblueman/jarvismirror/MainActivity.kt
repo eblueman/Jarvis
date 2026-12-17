@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
+import android.os.Process
 import android.text.InputType
 import android.view.Gravity
 import android.widget.Button
@@ -134,6 +135,21 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(status)
         setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    override fun onPause() {
+        LogStore.log("ACTIVITY_PAUSE", "MainActivity paused; pid=${Process.myPid()}")
+        super.onPause()
+    }
+
+    override fun onStop() {
+        LogStore.log("ACTIVITY_STOP", "MainActivity stopped; service may continue independently; pid=${Process.myPid()}")
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        LogStore.log("ACTIVITY_DESTROY", "MainActivity destroyed; isFinishing=$isFinishing, changingConfigurations=$isChangingConfigurations, pid=${Process.myPid()}")
+        super.onDestroy()
     }
 
     private fun createSession() {

@@ -38,21 +38,32 @@ class MainActivity : AppCompatActivity() {
     ) { result ->
         val data = result.data
         val socketUrl = hostWsUrl
+        LogStore.log("CAPTURE_RESULT", "resultCode=${result.resultCode}, dataPresent=${data != null}, hostSocketPresent=${socketUrl != null}")
         if (result.resultCode == Activity.RESULT_OK && data != null && socketUrl != null) {
             val service = Intent(this, MirrorService::class.java).apply {
                 putExtra("resultCode", result.resultCode)
                 putExtra("resultData", data)
                 putExtra("hostWsUrl", socketUrl)
             }
-            ContextCompat.startForegroundService(this, service)
-            status.text = "Screen sharing is active. Return to ChatGPT."
+            try {
+                LogStore.log("SERVICE_START", "Requesting MirrorService foreground start")
+                ContextCompat.startForegroundService(this, service)
+                status.text = "Screen sharing is starting. Return to ChatGPT."
+                LogStore.log("SERVICE_START", "Foreground service start request submitted")
+            } catch (error: Exception) {
+                LogStore.log("SERVICE_START_ERROR", "Could not start MirrorService", error)
+                status.text = "Could not start sharing. Check Documents/JarvisLiveMirror."
+            }
         } else {
             status.text = "Screen sharing was cancelled."
+            LogStore.log("CAPTURE_RESULT", "Permission was cancelled or required data was missing")
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        LogStore.initialize(applicationContext)
+        LogStore.log("APP", "MainActivity created; Android SDK=" + android.os.Build.VERSION.SDK_INT)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -100,7 +111,13 @@ class MainActivity : AppCompatActivity() {
                     status.text = "Create a viewer link first."
                 } else {
                     val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    captureLauncher.launch(manager.createScreenCaptureIntent())
+                    LogStore.log("CAPTURE_REQUEST", "Launching Android screen-capture permission dialog")
+                    try {
+                        captureLauncher.launch(manager.createScreenCaptureIntent())
+                    } catch (error: Exception) {
+                        LogStore.log("CAPTURE_REQUEST_ERROR", "Could not launch screen-capture permission dialog", error)
+                        status.text = "Could not request screen capture permission."
+                    }
                 }
             }
         })
@@ -126,6 +143,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         status.text = "Creating private session…"
+        LogStore.log("SESSION", "Creating viewer session")
         Thread {
             try {
                 val request = Request.Builder()
@@ -138,6 +156,7 @@ class MainActivity : AppCompatActivity() {
                     if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}: $body")
                     val payload = JSONObject(body)
                     hostWsUrl = payload.getString("hostWsUrl")
+                    LogStore.log("SESSION", "Viewer session created successfully")
                     viewerUrl = payload.getString("viewerUrl")
                     runOnUiThread {
                         link.text = viewerUrl
@@ -145,6 +164,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (error: Exception) {
+                LogStore.log("SESSION_ERROR", "Viewer session creation failed", error)
                 runOnUiThread { status.text = "Error: ${error.message}" }
             }
         }.start()

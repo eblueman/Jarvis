@@ -1,6 +1,8 @@
 package com.eblueman.jarvismirror
 
 import android.app.Activity
+import android.app.ActivityManager
+import android.os.Build
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -64,7 +66,8 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         LogStore.initialize(applicationContext)
-        LogStore.log("APP", "MainActivity created; Android SDK=" + android.os.Build.VERSION.SDK_INT)
+        logPreviousProcessExitReasons()
+        LogStore.log("APP", "MainActivity created; Android SDK=" + Build.VERSION.SDK_INT)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -135,6 +138,50 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(status)
         setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+
+    private fun logPreviousProcessExitReasons() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val manager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val exits = manager.getHistoricalProcessExitReasons(packageName, 0, 5)
+            if (exits.isEmpty()) {
+                LogStore.log("PROCESS_EXIT_HISTORY", "No historical process exit records returned")
+                return
+            }
+            for (exit in exits) {
+                LogStore.log(
+                    "PROCESS_EXIT_HISTORY",
+                    "reason=${exit.reason}, status=${exit.status}, importance=${exit.importance}, " +
+                        "timestamp=${exit.timestamp}, process=${exit.processName}, " +
+                        "description=${exit.description}, pssKb=${exit.pss}, rssKb=${exit.rss}"
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                    (exit.reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE ||
+                     exit.reason == android.app.ApplicationExitInfo.REASON_CRASH)) {
+                    try {
+                        val trace = exit.traceInputStream
+                        if (trace != null) {
+                            trace.use { input ->
+                                val buffer = ByteArray(12 * 1024)
+                                val count = input.read(buffer)
+                                if (count > 0) {
+                                    LogStore.log(
+                                        "PROCESS_EXIT_TRACE",
+                                        String(buffer, 0, count, Charsets.UTF_8)
+                                    )
+                                }
+                            }
+                        }
+                    } catch (traceError: Exception) {
+                        LogStore.log("PROCESS_EXIT_TRACE_ERROR", "Could not read previous exit trace", traceError)
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            LogStore.log("PROCESS_EXIT_HISTORY_ERROR", "Could not query Android process exit history", error)
+        }
     }
 
     override fun onPause() {

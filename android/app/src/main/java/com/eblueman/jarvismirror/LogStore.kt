@@ -24,6 +24,7 @@ object LogStore {
 
     fun initialize(context: Context) {
         appContext = context.applicationContext
+        installCrashHandler()
         synchronized(lock) {
             if (logUri == null) createLogFile()
         }
@@ -52,6 +53,22 @@ object LogStore {
             } catch (writeError: Exception) {
                 Log.e(TAG, "Unable to write diagnostic log", writeError)
             }
+        }
+    }
+
+    private fun installCrashHandler() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        if (previous is JarvisCrashHandler) return
+        Thread.setDefaultUncaughtExceptionHandler(JarvisCrashHandler(previous))
+    }
+
+    private class JarvisCrashHandler(
+        private val previous: Thread.UncaughtExceptionHandler?
+    ) : Thread.UncaughtExceptionHandler {
+        override fun uncaughtException(thread: Thread, error: Throwable) {
+            log("FATAL_CRASH", "Uncaught exception on thread ${thread.name}", error)
+            previous?.uncaughtException(thread, error)
+                ?: android.os.Process.killProcess(android.os.Process.myPid())
         }
     }
 

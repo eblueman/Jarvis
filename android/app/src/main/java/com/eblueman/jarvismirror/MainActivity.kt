@@ -163,16 +163,13 @@ class MainActivity : AppCompatActivity() {
                     try {
                         val trace = exit.traceInputStream
                         if (trace != null) {
-                            trace.use { input ->
-                                val buffer = ByteArray(12 * 1024)
-                                val count = input.read(buffer)
-                                if (count > 0) {
-                                    LogStore.log(
-                                        "PROCESS_EXIT_TRACE",
-                                        String(buffer, 0, count, Charsets.UTF_8)
-                                    )
-                                }
-                            }
+                            val saved = LogStore.writeNativeTrace(trace)
+                            LogStore.log(
+                                "PROCESS_EXIT_TRACE",
+                                "Native trace export completed; savedFile=$saved, reason=${exit.reason}, status=${exit.status}"
+                            )
+                        } else {
+                            LogStore.log("PROCESS_EXIT_TRACE", "Android returned no native trace stream")
                         }
                     } catch (traceError: Exception) {
                         LogStore.log("PROCESS_EXIT_TRACE_ERROR", "Could not read previous exit trace", traceError)

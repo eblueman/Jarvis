@@ -10,6 +10,7 @@ import android.util.Log
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.io.InputStream
 
 /**
  * Writes diagnostic events to Documents/JarvisLiveMirror.
@@ -53,6 +54,54 @@ object LogStore {
             } catch (writeError: Exception) {
                 Log.e(TAG, "Unable to write diagnostic log", writeError)
             }
+        }
+    }
+
+
+    /**
+     * Persists the original Android ApplicationExitInfo trace without converting
+     * its protobuf bytes to text. The stream is copied directly to MediaStore.
+     * A 32 MiB cap prevents an unexpectedly large trace from exhausting storage.
+     */
+    fun writeNativeTrace(input: InputStream): String? {
+        val context = appContext ?: return null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val displayName = "jarvis-native-trace-$stamp.pb"
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, RELATIVE_DIR)
+        }
+        val uri = context.contentResolver.insert(
+            MediaStore.Files.getContentUri("external"),
+            values
+        ) ?: return null
+        try {
+            context.contentResolver.openOutputStream(uri, "w")?.use { output ->
+                input.use { source ->
+                    val buffer = ByteArray(8192)
+                    var total = 0L
+                    val maxBytes = 32L * 1024L * 1024L
+                    while (total < maxBytes) {
+                        val allowed = minOf(buffer.size.toLong(), maxBytes - total).toInt()
+                        val count = source.read(buffer, 0, allowed)
+                        if (count < 0) break
+                        if (count == 0) continue
+                        output.write(buffer, 0, count)
+                        total += count
+                    }
+                    output.flush()
+                    log("PROCESS_EXIT_TRACE_FILE", "Saved original native trace; file=$displayName, bytes=$total, capped=${total >= maxBytes}")
+                }
+            } ?: run {
+                log("PROCESS_EXIT_TRACE_ERROR", "Could not open output stream for $displayName")
+                return null
+            }
+            return displayName
+        } catch (error: Exception) {
+            log("PROCESS_EXIT_TRACE_ERROR", "Could not save original native trace", error)
+            return null
         }
     }
 

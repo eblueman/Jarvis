@@ -6,9 +6,9 @@ export default {async fetch(request,env){const u=new URL(request.url);if(request
 if(u.pathname==='/health')return json({ok:true,service:'jarvis-live-mirror',status:'ready'});
 if(u.pathname==='/api/sessions'&&request.method==='POST'){if(!env.OWNER_KEY)return json({error:'OWNER_KEY is not configured'},503);const auth=request.headers.get('authorization')||'';if(!equal(auth,'Bearer '+env.OWNER_KEY))return json({error:'unauthorized'},401);const id=crypto.randomUUID(),hostToken=token256(),viewerToken=token256(),stub=env.ROOMS.get(env.ROOMS.idFromName(id)),createdAt=Date.now();
 let iceServers=[{urls:["stun:stun.cloudflare.com:3478"]},{urls:["stun:stun.l.google.com:19302"]}];
-if(env.TURN_KEY_ID&&env.TURN_API_TOKEN){
+if(env.TURN_KEY_ID&&env.TURN_KEY_API_TOKEN){
  try{
-  const turnResponse=await fetch("https://rtc.live.cloudflare.com/v1/turn/keys/"+encodeURIComponent(env.TURN_KEY_ID)+"/credentials/generate-ice-servers",{method:"POST",headers:{"Authorization":"Bearer "+env.TURN_API_TOKEN,"Content-Type":"application/json"},body:JSON.stringify({ttl:7200})});
+  const turnResponse=await fetch("https://rtc.live.cloudflare.com/v1/turn/keys/"+encodeURIComponent(env.TURN_KEY_ID)+"/credentials/generate-ice-servers",{method:"POST",headers:{"Authorization":"Bearer "+env.TURN_KEY_API_TOKEN,"Content-Type":"application/json"},body:JSON.stringify({ttl:7200})});
   if(turnResponse.ok){const turnData=await turnResponse.json();if(Array.isArray(turnData.iceServers)&&turnData.iceServers.length)iceServers=turnData.iceServers;else console.log("[Jarvis] TURN API returned no iceServers");}
   else console.log("[Jarvis] TURN credential request failed",{status:turnResponse.status,body:(await turnResponse.text()).slice(0,300)});
  }catch(error){console.log("[Jarvis] TURN credential request error",String(error));}

@@ -67,7 +67,7 @@ class MirrorService : Service() {
             startHeartbeat()
         } catch (error: Exception) {
             LogStore.log("FOREGROUND_ERROR", "startForeground failed", error)
-            stopSelf()
+            stopWithReason("foreground-start-failed")
             return START_NOT_STICKY
         }
 
@@ -77,7 +77,7 @@ class MirrorService : Service() {
         LogStore.log("SERVICE_INTENT", "resultCode=$resultCode, permissionDataPresent=${permissionData != null}, signalingUrlPresent=${!signalingUrl.isNullOrBlank()}")
         if (resultCode != Activity.RESULT_OK || permissionData == null || signalingUrl.isNullOrBlank()) {
             LogStore.log("SERVICE_INTENT_ERROR", "Required screen capture or signaling data missing")
-            stopSelf()
+            stopWithReason("invalid-service-intent")
             return START_NOT_STICKY
         }
         startCaptureAndConnect(permissionData, signalingUrl)
@@ -104,8 +104,8 @@ class MirrorService : Service() {
                 textureHelper = SurfaceTextureHelper.create("JarvisScreenCapture", egl!!.eglBaseContext)
                 capturer = ScreenCapturerAndroid(permissionData, object : MediaProjection.Callback() {
                     override fun onStop() {
-                        LogStore.log("MEDIA_PROJECTION_STOP", "Android stopped screen capture/session")
-                        stopSelf()
+                        LogStore.log("MEDIA_PROJECTION_STOP", "Android stopped screen capture/session; pid=${Process.myPid()}")
+                        stopWithReason("media-projection-stopped-by-system")
                     }
                 })
                 LogStore.log("CAPTURE_INIT", "Initializing ScreenCapturerAndroid")

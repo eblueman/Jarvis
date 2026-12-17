@@ -1,0 +1,152 @@
+package com.eblueman.jarvismirror
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+class MainActivity : AppCompatActivity() {
+    private val baseUrl = "https://jarvis.eblueman.workers.dev"
+    private val http = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
+    private lateinit var ownerKey: EditText
+    private lateinit var status: TextView
+    private lateinit var link: TextView
+    private var hostWsUrl: String? = null
+    private var viewerUrl: String? = null
+
+    private val captureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        val socketUrl = hostWsUrl
+        if (result.resultCode == Activity.RESULT_OK && data != null && socketUrl != null) {
+            val service = Intent(this, MirrorService::class.java).apply {
+                putExtra("resultCode", result.resultCode)
+                putExtra("resultData", data)
+                putExtra("hostWsUrl", socketUrl)
+            }
+            ContextCompat.startForegroundService(this, service)
+            status.text = "Screen sharing is active. Return to ChatGPT."
+        } else {
+            status.text = "Screen sharing was cancelled."
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(28, 36, 28, 28)
+        }
+        root.addView(TextView(this).apply {
+            text = "Jarvis Live Mirror"
+            textSize = 25f
+        })
+        root.addView(TextView(this).apply {
+            text = "Create a private viewer link, send it, then start full-screen sharing."
+            textSize = 14f
+            setPadding(0, 12, 0, 20)
+        })
+        ownerKey = EditText(this).apply {
+            hint = "Owner key"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            singleLine = true
+        }
+        root.addView(ownerKey)
+        root.addView(Button(this).apply {
+            text = "1 · Create viewer link"
+            setOnClickListener { createSession() }
+        })
+        link = TextView(this).apply {
+            text = "Viewer link will appear here"
+            setTextIsSelectable(true)
+            setPadding(0, 18, 0, 18)
+        }
+        root.addView(link)
+        root.addView(Button(this).apply {
+            text = "Copy viewer link"
+            setOnClickListener {
+                viewerUrl?.let { value ->
+                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Jarvis viewer link", value))
+                    status.text = "Viewer link copied."
+                }
+            }
+        })
+        root.addView(Button(this).apply {
+            text = "2 · Start screen sharing"
+            setOnClickListener {
+                if (hostWsUrl == null) {
+                    status.text = "Create a viewer link first."
+                } else {
+                    val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    captureLauncher.launch(manager.createScreenCaptureIntent())
+                }
+            }
+        })
+        root.addView(Button(this).apply {
+            text = "Stop sharing"
+            setOnClickListener {
+                stopService(Intent(this@MainActivity, MirrorService::class.java))
+                status.text = "Sharing stopped."
+            }
+        })
+        status = TextView(this).apply {
+            text = "Ready"
+            setPadding(0, 22, 0, 0)
+        }
+        root.addView(status)
+        setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    private fun createSession() {
+        val key = ownerKey.text.toString().trim()
+        if (key.isEmpty()) {
+            status.text = "Enter the owner key configured on Cloudflare."
+            return
+        }
+        status.text = "Creating private session…"
+        Thread {
+            try {
+                val request = Request.Builder()
+                    .url("$baseUrl/api/sessions")
+                    .header("Authorization", "Bearer $key")
+                    .post("{}".toRequestBody("application/json".toMediaType()))
+                    .build()
+                http.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}: $body")
+                    val payload = JSONObject(body)
+                    hostWsUrl = payload.getString("hostWsUrl")
+                    viewerUrl = payload.getString("viewerUrl")
+                    runOnUiThread {
+                        link.text = viewerUrl
+                        status.text = "Link created. Send it to your viewer."
+                    }
+                }
+            } catch (error: Exception) {
+                runOnUiThread { status.text = "Error: ${error.message}" }
+            }
+        }.start()
+    }
+}

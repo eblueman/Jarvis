@@ -35,6 +35,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var link: TextView
     private var hostWsUrl: String? = null
     private var viewerUrl: String? = null
+    private var pendingIceServers: String = "[]"
 
     private val captureLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -47,6 +48,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra("resultCode", result.resultCode)
                 putExtra("resultData", data)
                 putExtra("hostWsUrl", socketUrl)
+                putExtra("iceServers", pendingIceServers)
             }
             try {
                 LogStore.log("SERVICE_START", "Requesting MirrorService foreground start")
@@ -216,7 +218,8 @@ class MainActivity : AppCompatActivity() {
                     if (!response.isSuccessful) throw IllegalStateException("HTTP ${response.code}: $body")
                     val payload = JSONObject(body)
                     hostWsUrl = payload.getString("hostWsUrl")
-                    LogStore.log("SESSION", "Viewer session created successfully")
+                    pendingIceServers = payload.optJSONArray("iceServers")?.toString() ?: "[]"
+                    LogStore.log("SESSION", "Viewer session created successfully; ICE servers=${org.json.JSONArray(pendingIceServers).length()}, TURN configured=${payload.optBoolean("turnAvailable", false)}")
                     viewerUrl = payload.getString("viewerUrl")
                     runOnUiThread {
                         link.text = viewerUrl

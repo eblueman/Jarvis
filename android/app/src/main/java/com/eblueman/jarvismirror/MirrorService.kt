@@ -9,6 +9,8 @@ import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.IBinder
+import android.os.Process
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,6 +23,11 @@ import java.util.concurrent.Executors
 
 class MirrorService : Service() {
     private val worker = Executors.newSingleThreadExecutor()
+    private val heartbeat = Executors.newSingleThreadScheduledExecutor()
+    @Volatile private var heartbeatTask: java.util.concurrent.ScheduledFuture<*>? = null
+    @Volatile private var serviceStartedAt = 0L
+    @Volatile private var stopReason = "none"
+    @Volatile private var lastSignalType = "none"
     private val http = OkHttpClient()
     private var socket: WebSocket? = null
     private var socketOpen = false
@@ -40,7 +47,8 @@ class MirrorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        LogStore.log("SERVICE", "onStartCommand entered; startId=$startId")
+        serviceStartedAt = SystemClock.elapsedRealtime()
+        LogStore.log("SERVICE", "onStartCommand entered; startId=$startId, pid=${Process.myPid()}, thread=${Thread.currentThread().name}")
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, "jarvis-mirror")
             .setContentTitle("Jarvis is sharing your screen")
@@ -55,7 +63,8 @@ class MirrorService : Service() {
             } else {
                 startForeground(21, notification)
             }
-            LogStore.log("FOREGROUND", "Foreground service started successfully")
+            LogStore.log("FOREGROUND", "Foreground service started successfully; type=mediaProjection")
+            startHeartbeat()
         } catch (error: Exception) {
             LogStore.log("FOREGROUND_ERROR", "startForeground failed", error)
             stopSelf()
@@ -161,25 +170,34 @@ class MirrorService : Service() {
                         try {
                             val message = JSONObject(text)
                             val messageType = message.optString("type", "unknown")
-                            LogStore.log("SIGNALING_IN", "type=" + messageType + ", bytes=" + text.toByteArray(Charsets.UTF_8).size)
+                            lastSignalType = messageType
+                            LogStore.log("SIGNALING_IN", "type=" + messageType + ", bytes=" + text.toByteArray(Charsets.UTF_8).size + ", thread=" + Thread.currentThread().name)
                             when (messageType) {
                                 "viewer-ready" -> { LogStore.log("SIGNALING", "Viewer ready; creating offer"); createOffer() }
                                 "answer" -> {
                                     val sdp = message.getJSONObject("sdp").getString("sdp")
                                     LogStore.log("SDP_ANSWER", "Received answer SDP length=" + sdp.length)
-                                    peer?.setRemoteDescription(object : SdpObserver {
+                                    val activePeer = peer
+                                    if (activePeer == null) {
+                                        LogStore.log("SDP_REMOTE_ERROR", "PeerConnection was null while applying remote answer")
+                                        stopWithReason("peer-null-on-answer")
+                                        return
+                                    }
+                                    LogStore.log("SDP_REMOTE_SET", "Applying remote answer to PeerConnection")
+                                    activePeer.setRemoteDescription(object : SdpObserver {
                                         override fun onSetSuccess() {
                                             remoteDescriptionSet = true
-                                            LogStore.log("SDP_REMOTE_SET", "Remote answer applied; queued ICE=" + pendingRemoteIce.size)
+                                            LogStore.log("SDP_REMOTE_SET_SUCCESS", "Remote answer applied; queued ICE=" + pendingRemoteIce.size)
                                             synchronized(pendingRemoteIce) {
                                                 pendingRemoteIce.forEach { val added = peer?.addIceCandidate(it); LogStore.log("ICE_REMOTE_ADD", "Queued candidate accepted=" + added) }
                                                 pendingRemoteIce.clear()
                                             }
                                         }
-                                        override fun onSetFailure(error: String?) { LogStore.log("SDP_REMOTE_ERROR", "Could not apply remote answer: " + error); stopSelf() }
+                                        override fun onSetFailure(error: String?) { LogStore.log("SDP_REMOTE_ERROR", "Could not apply remote answer: " + error); stopWithReason("remote-answer-rejected") }
                                         override fun onCreateSuccess(description: SessionDescription?) {}
                                         override fun onCreateFailure(error: String?) {}
                                     }, SessionDescription(SessionDescription.Type.ANSWER, sdp))
+                                    LogStore.log("SDP_REMOTE_SET_REQUESTED", "setRemoteDescription call returned")
                                 }
                                 "ice" -> {
                                     val c = message.getJSONObject("candidate")
@@ -198,23 +216,34 @@ class MirrorService : Service() {
                                         }
                                     }
                                 }
-                                "ended" -> { LogStore.log("SIGNALING", "Worker sent ended message"); stopSelf() }
+                                "ended" -> { LogStore.log("SIGNALING", "Worker sent ended message"); stopWithReason("worker-ended-session") }
                                 else -> LogStore.log("SIGNALING_UNKNOWN", "Unhandled message type=" + messageType)
                             }
                         } catch (error: Exception) {
                             LogStore.log("SIGNALING_PARSE_ERROR", "Could not process signaling message", error)
-                            stopSelf()
+                            stopWithReason("signaling-message-processing-failed")
                         }
                     }
 
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        LogStore.log("SIGNALING_CLOSING", "WebSocket closing; code=$code, reason=$reason")
+                    }
+
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        socketOpen = false
+                        LogStore.log("SIGNALING_CLOSED", "WebSocket closed; code=$code, reason=$reason")
+                        if (stopReason == "none") stopWithReason("websocket-closed-unexpectedly")
+                    }
+
                     override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
-                        LogStore.log("SIGNALING_ERROR", "WebSocket failure; HTTP ${response?.code}", error)
-                        stopSelf()
+                        socketOpen = false
+                        LogStore.log("SIGNALING_ERROR", "WebSocket failure; HTTP ${response?.code}; stopReason=$stopReason", error)
+                        stopWithReason("websocket-failure")
                     }
                 })
             } catch (error: Exception) {
                 LogStore.log("CAPTURE_FATAL", "Unhandled error while initializing capture/WebRTC", error)
-                stopSelf()
+                stopWithReason("capture-or-webrtc-initialization-failed")
             }
         }
     }
@@ -229,14 +258,14 @@ class MirrorService : Service() {
                         send(JSONObject().put("type", "offer").put("sdp", JSONObject()
                             .put("type", "offer").put("sdp", description.description)))
                     }
-                    override fun onSetFailure(error: String?) { LogStore.log("SDP_LOCAL_ERROR", "Could not apply local offer: " + error); stopSelf() }
+                    override fun onSetFailure(error: String?) { LogStore.log("SDP_LOCAL_ERROR", "Could not apply local offer: " + error); stopWithReason("local-offer-rejected") }
                     override fun onCreateSuccess(description: SessionDescription?) {}
                     override fun onCreateFailure(error: String?) {}
                 }, description)
             }
             override fun onSetSuccess() {}
-            override fun onCreateFailure(error: String?) { LogStore.log("SDP_OFFER_ERROR", "Could not create offer: " + error); stopSelf() }
-            override fun onSetFailure(error: String?) { LogStore.log("SDP_OFFER_SET_ERROR", "Offer set failure: " + error) }
+            override fun onCreateFailure(error: String?) { LogStore.log("SDP_OFFER_ERROR", "Could not create offer: " + error); stopWithReason("offer-creation-failed") }
+            override fun onSetFailure(error: String?) { LogStore.log("SDP_OFFER_SET_ERROR", "Offer set failure: " + error); stopWithReason("offer-set-failed") }
         }, MediaConstraints())
     }
 
@@ -255,6 +284,41 @@ class MirrorService : Service() {
         }
     }
 
+    private fun startHeartbeat() {
+        heartbeatTask?.cancel(false)
+        heartbeatTask = heartbeat.scheduleAtFixedRate({
+            try {
+                val queuedIce = synchronized(pendingRemoteIce) { pendingRemoteIce.size }
+                val queuedSignals = synchronized(pendingSignals) { pendingSignals.size }
+                val elapsed = if (serviceStartedAt > 0L) SystemClock.elapsedRealtime() - serviceStartedAt else -1L
+                LogStore.log("SERVICE_HEARTBEAT", "alive=true, pid=${Process.myPid()}, elapsedMs=$elapsed, frames=$localFrameCount, socketOpen=$socketOpen, remoteDescriptionSet=$remoteDescriptionSet, queuedIce=$queuedIce, queuedSignals=$queuedSignals, lastSignal=$lastSignalType, stopReason=$stopReason")
+            } catch (error: Exception) {
+                LogStore.log("HEARTBEAT_ERROR", "Heartbeat diagnostic failed", error)
+            }
+        }, 5, 5, TimeUnit.SECONDS)
+    }
+
+    private fun stopWithReason(reason: String) {
+        if (stopReason == "none") stopReason = reason
+        LogStore.log("SERVICE_STOP_REQUEST", "reason=$reason, firstReason=$stopReason, pid=${Process.myPid()}, thread=${Thread.currentThread().name}")
+        stopSelf()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        LogStore.log("SERVICE_TASK_REMOVED", "Task removed from recents")
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        LogStore.log("SERVICE_TRIM_MEMORY", "level=$level, pid=${Process.myPid()}")
+        super.onTrimMemory(level)
+    }
+
+    override fun onLowMemory() {
+        LogStore.log("SERVICE_LOW_MEMORY", "Android reported low memory; pid=${Process.myPid()}")
+        super.onLowMemory()
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java)
@@ -265,7 +329,9 @@ class MirrorService : Service() {
     }
 
     override fun onDestroy() {
-        LogStore.log("SERVICE", "MirrorService onDestroy; cleaning up resources")
+        val elapsed = if (serviceStartedAt > 0L) SystemClock.elapsedRealtime() - serviceStartedAt else -1L
+        heartbeatTask?.cancel(false)
+        LogStore.log("SERVICE_DESTROY", "onDestroy; stopReason=$stopReason, elapsedMs=$elapsed, pid=${Process.myPid()}, frames=$localFrameCount, socketOpen=$socketOpen, remoteDescriptionSet=$remoteDescriptionSet, lastSignal=$lastSignalType, thread=${Thread.currentThread().name}")
         socketOpen = false
         try { socket?.close(1000, "sender stopped") } catch (_: Exception) {}
         try { capturer?.stopCapture(); capturer?.dispose() } catch (error: Exception) { LogStore.log("CLEANUP_ERROR", "Capturer cleanup failed", error) }
@@ -279,6 +345,7 @@ class MirrorService : Service() {
             egl?.release()
         } catch (_: Exception) {}
         worker.shutdownNow()
+        heartbeat.shutdownNow()
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }

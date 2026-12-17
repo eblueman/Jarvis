@@ -34,6 +34,8 @@ class MirrorService : Service() {
     private var videoSource: VideoSource? = null
     private var capturer: ScreenCapturerAndroid? = null
     private var textureHelper: SurfaceTextureHelper? = null
+    private var localVideoTrack: VideoTrack? = null
+    private var localFrameCount = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -93,6 +95,7 @@ class MirrorService : Service() {
                 textureHelper = SurfaceTextureHelper.create("JarvisScreenCapture", egl!!.eglBaseContext)
                 capturer = ScreenCapturerAndroid(permissionData, object : MediaProjection.Callback() {
                     override fun onStop() {
+                        LogStore.log("MEDIA_PROJECTION_STOP", "Android stopped screen capture/session")
                         stopSelf()
                     }
                 })
@@ -107,13 +110,14 @@ class MirrorService : Service() {
                 )
                 LogStore.log("WEBRTC_PEER", "Creating peer connection")
                 peer = factory!!.createPeerConnection(PeerConnection.RTCConfiguration(ice), object : PeerConnection.Observer {
-                    override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
-                    override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {}
-                    override fun onStandardizedIceConnectionChange(state: PeerConnection.IceConnectionState?) {}
-                    override fun onConnectionChange(state: PeerConnection.PeerConnectionState?) {}
-                    override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-                    override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
+                    override fun onSignalingChange(state: PeerConnection.SignalingState?) { LogStore.log("PC_SIGNALING_STATE", "state=" + state) }
+                    override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) { LogStore.log("ICE_CONNECTION_STATE", "state=" + state) }
+                    override fun onStandardizedIceConnectionChange(state: PeerConnection.IceConnectionState?) { LogStore.log("ICE_STANDARD_STATE", "state=" + state) }
+                    override fun onConnectionChange(state: PeerConnection.PeerConnectionState?) { LogStore.log("PEER_CONNECTION_STATE", "state=" + state) }
+                    override fun onIceConnectionReceivingChange(receiving: Boolean) { LogStore.log("ICE_RECEIVING", "receiving=" + receiving) }
+                    override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) { LogStore.log("ICE_GATHERING_STATE", "state=" + state) }
                     override fun onIceCandidate(candidate: IceCandidate) {
+                        LogStore.log("ICE_LOCAL_CANDIDATE", "mid=" + candidate.sdpMid + ", line=" + candidate.sdpMLineIndex + ", length=" + candidate.sdp.length)
                         send(JSONObject().put("type", "ice").put("candidate", JSONObject()
                             .put("sdpMid", candidate.sdpMid)
                             .put("sdpMLineIndex", candidate.sdpMLineIndex)
@@ -124,13 +128,23 @@ class MirrorService : Service() {
                     override fun onRemoveStream(stream: MediaStream?) {}
                     override fun onDataChannel(channel: DataChannel?) {}
                     override fun onRenegotiationNeeded() {}
-                    override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {}
-                    override fun onTrack(transceiver: RtpTransceiver?) {}
+                    override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) { LogStore.log("REMOTE_TRACK", "onAddTrack receiverPresent=" + (receiver != null) + ", streams=" + (streams?.size ?: 0)) }
+                    override fun onTrack(transceiver: RtpTransceiver?) { LogStore.log("REMOTE_TRACK", "onTrack transceiverPresent=" + (transceiver != null)) }
                 }) ?: throw IllegalStateException("Unable to create WebRTC peer connection")
 
                 val track = factory!!.createVideoTrack("jarvis-screen", videoSource)
+                localVideoTrack = track
                 track.setEnabled(true)
                 peer!!.addTrack(track, listOf("jarvis-screen-stream"))
+                LogStore.log("VIDEO_TRACK", "Local video track created; enabled=" + track.enabled())
+                track.addSink(object : VideoSink {
+                    override fun onFrame(frame: VideoFrame) {
+                        localFrameCount++
+                        if (localFrameCount == 1L || localFrameCount % 150L == 0L) {
+                            LogStore.log("VIDEO_FRAME", "Local frames=" + localFrameCount + ", size=" + frame.buffer.width + "x" + frame.buffer.height)
+                        }
+                    }
+                })
 
                 LogStore.log("SIGNALING", "Opening signaling WebSocket")
                 socket = http.newWebSocket(Request.Builder().url(signalingUrl).build(), object : WebSocketListener() {
@@ -144,22 +158,25 @@ class MirrorService : Service() {
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
-                        LogStore.log("SIGNALING_MESSAGE", "Received signaling message (0 chars)")
                         try {
                             val message = JSONObject(text)
-                            when (message.optString("type")) {
-                                "viewer-ready" -> createOffer()
+                            val messageType = message.optString("type", "unknown")
+                            LogStore.log("SIGNALING_IN", "type=" + messageType + ", bytes=" + text.toByteArray(Charsets.UTF_8).size)
+                            when (messageType) {
+                                "viewer-ready" -> { LogStore.log("SIGNALING", "Viewer ready; creating offer"); createOffer() }
                                 "answer" -> {
                                     val sdp = message.getJSONObject("sdp").getString("sdp")
+                                    LogStore.log("SDP_ANSWER", "Received answer SDP length=" + sdp.length)
                                     peer?.setRemoteDescription(object : SdpObserver {
                                         override fun onSetSuccess() {
                                             remoteDescriptionSet = true
+                                            LogStore.log("SDP_REMOTE_SET", "Remote answer applied; queued ICE=" + pendingRemoteIce.size)
                                             synchronized(pendingRemoteIce) {
-                                                pendingRemoteIce.forEach { peer?.addIceCandidate(it) }
+                                                pendingRemoteIce.forEach { val added = peer?.addIceCandidate(it); LogStore.log("ICE_REMOTE_ADD", "Queued candidate accepted=" + added) }
                                                 pendingRemoteIce.clear()
                                             }
                                         }
-                                        override fun onSetFailure(error: String?) { stopSelf() }
+                                        override fun onSetFailure(error: String?) { LogStore.log("SDP_REMOTE_ERROR", "Could not apply remote answer: " + error); stopSelf() }
                                         override fun onCreateSuccess(description: SessionDescription?) {}
                                         override fun onCreateFailure(error: String?) {}
                                     }, SessionDescription(SessionDescription.Type.ANSWER, sdp))
@@ -172,13 +189,20 @@ class MirrorService : Service() {
                                         c.getString("candidate")
                                     )
                                     synchronized(pendingRemoteIce) {
-                                        if (remoteDescriptionSet) peer?.addIceCandidate(candidate)
-                                        else pendingRemoteIce.add(candidate)
+                                        if (remoteDescriptionSet) {
+                                            val added = peer?.addIceCandidate(candidate)
+                                            LogStore.log("ICE_REMOTE_ADD", "Candidate accepted=" + added)
+                                        } else {
+                                            pendingRemoteIce.add(candidate)
+                                            LogStore.log("ICE_REMOTE_QUEUE", "Queued remote candidate; count=" + pendingRemoteIce.size)
+                                        }
                                     }
                                 }
-                                "ended" -> stopSelf()
+                                "ended" -> { LogStore.log("SIGNALING", "Worker sent ended message"); stopSelf() }
+                                else -> LogStore.log("SIGNALING_UNKNOWN", "Unhandled message type=" + messageType)
                             }
-                        } catch (_: Exception) {
+                        } catch (error: Exception) {
+                            LogStore.log("SIGNALING_PARSE_ERROR", "Could not process signaling message", error)
                             stopSelf()
                         }
                     }
@@ -198,27 +222,36 @@ class MirrorService : Service() {
     private fun createOffer() {
         peer?.createOffer(object : SdpObserver {
             override fun onCreateSuccess(description: SessionDescription) {
+                LogStore.log("SDP_OFFER", "Created offer SDP length=" + description.description.length)
                 peer?.setLocalDescription(object : SdpObserver {
                     override fun onSetSuccess() {
+                        LogStore.log("SDP_LOCAL_SET", "Local offer applied; sending offer")
                         send(JSONObject().put("type", "offer").put("sdp", JSONObject()
                             .put("type", "offer").put("sdp", description.description)))
                     }
-                    override fun onSetFailure(error: String?) { stopSelf() }
+                    override fun onSetFailure(error: String?) { LogStore.log("SDP_LOCAL_ERROR", "Could not apply local offer: " + error); stopSelf() }
                     override fun onCreateSuccess(description: SessionDescription?) {}
                     override fun onCreateFailure(error: String?) {}
                 }, description)
             }
             override fun onSetSuccess() {}
-            override fun onCreateFailure(error: String?) { stopSelf() }
-            override fun onSetFailure(error: String?) {}
+            override fun onCreateFailure(error: String?) { LogStore.log("SDP_OFFER_ERROR", "Could not create offer: " + error); stopSelf() }
+            override fun onSetFailure(error: String?) { LogStore.log("SDP_OFFER_SET_ERROR", "Offer set failure: " + error) }
         }, MediaConstraints())
     }
 
     private fun send(message: JSONObject) {
+        val payload = message.toString()
+        val type = message.optString("type", "unknown")
         synchronized(pendingSignals) {
             val ws = socket
-            if (socketOpen && ws != null) ws.send(message.toString())
-            else pendingSignals.add(message.toString())
+            if (socketOpen && ws != null) {
+                val accepted = ws.send(payload)
+                LogStore.log("SIGNALING_OUT", "type=" + type + ", accepted=" + accepted + ", bytes=" + payload.toByteArray(Charsets.UTF_8).size)
+            } else {
+                pendingSignals.add(payload)
+                LogStore.log("SIGNALING_QUEUE", "type=" + type + ", queued=" + pendingSignals.size)
+            }
         }
     }
 
@@ -235,8 +268,9 @@ class MirrorService : Service() {
         LogStore.log("SERVICE", "MirrorService onDestroy; cleaning up resources")
         socketOpen = false
         try { socket?.close(1000, "sender stopped") } catch (_: Exception) {}
-        try { capturer?.stopCapture(); capturer?.dispose() } catch (_: Exception) {}
+        try { capturer?.stopCapture(); capturer?.dispose() } catch (error: Exception) { LogStore.log("CLEANUP_ERROR", "Capturer cleanup failed", error) }
         try {
+            localVideoTrack?.dispose()
             peer?.close()
             peer?.dispose()
             videoSource?.dispose()

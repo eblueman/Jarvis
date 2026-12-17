@@ -38,6 +38,7 @@ class MirrorService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        LogStore.log("SERVICE", "onStartCommand entered; startId=$startId")
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, "jarvis-mirror")
             .setContentTitle("Jarvis is sharing your screen")
@@ -46,16 +47,25 @@ class MirrorService : Service() {
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(21, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-        } else {
-            startForeground(21, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(21, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            } else {
+                startForeground(21, notification)
+            }
+            LogStore.log("FOREGROUND", "Foreground service started successfully")
+        } catch (error: Exception) {
+            LogStore.log("FOREGROUND_ERROR", "startForeground failed", error)
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         val resultCode = intent?.getIntExtra("resultCode", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
         val permissionData = intent?.parcelableIntent("resultData")
         val signalingUrl = intent?.getStringExtra("hostWsUrl")
+        LogStore.log("SERVICE_INTENT", "resultCode=$resultCode, permissionDataPresent=${permissionData != null}, signalingUrlPresent=${!signalingUrl.isNullOrBlank()}")
         if (resultCode != Activity.RESULT_OK || permissionData == null || signalingUrl.isNullOrBlank()) {
+            LogStore.log("SERVICE_INTENT_ERROR", "Required screen capture or signaling data missing")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -66,7 +76,9 @@ class MirrorService : Service() {
     private fun startCaptureAndConnect(permissionData: Intent, signalingUrl: String) {
         worker.execute {
             try {
+                LogStore.log("CAPTURE_INIT", "Creating EGL context")
                 egl = EglBase.create()
+                LogStore.log("WEBRTC_INIT", "Initializing PeerConnectionFactory")
                 PeerConnectionFactory.initialize(
                     PeerConnectionFactory.InitializationOptions.builder(applicationContext)
                         .createInitializationOptions()
@@ -76,6 +88,7 @@ class MirrorService : Service() {
                     .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl!!.eglBaseContext))
                     .createPeerConnectionFactory()
 
+                LogStore.log("CAPTURE_INIT", "Creating video source and texture helper")
                 videoSource = factory!!.createVideoSource(false)
                 textureHelper = SurfaceTextureHelper.create("JarvisScreenCapture", egl!!.eglBaseContext)
                 capturer = ScreenCapturerAndroid(permissionData, object : MediaProjection.Callback() {
@@ -83,12 +96,16 @@ class MirrorService : Service() {
                         stopSelf()
                     }
                 })
+                LogStore.log("CAPTURE_INIT", "Initializing ScreenCapturerAndroid")
                 capturer!!.initialize(textureHelper, applicationContext, videoSource!!.capturerObserver)
+                LogStore.log("CAPTURE_INIT", "Starting screen capture at 1280x720, 15fps")
                 capturer!!.startCapture(1280, 720, 15)
+                LogStore.log("CAPTURE_INIT", "ScreenCapturerAndroid.startCapture returned successfully")
 
                 val ice = listOf(
                     PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
                 )
+                LogStore.log("WEBRTC_PEER", "Creating peer connection")
                 peer = factory!!.createPeerConnection(PeerConnection.RTCConfiguration(ice), object : PeerConnection.Observer {
                     override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
                     override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {}
@@ -115,8 +132,10 @@ class MirrorService : Service() {
                 track.setEnabled(true)
                 peer!!.addTrack(track, listOf("jarvis-screen-stream"))
 
+                LogStore.log("SIGNALING", "Opening signaling WebSocket")
                 socket = http.newWebSocket(Request.Builder().url(signalingUrl).build(), object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
+                        LogStore.log("SIGNALING", "WebSocket opened; HTTP ${response.code}")
                         synchronized(pendingSignals) {
                             socketOpen = true
                             pendingSignals.forEach { webSocket.send(it) }
@@ -125,6 +144,7 @@ class MirrorService : Service() {
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
+                        LogStore.log("SIGNALING_MESSAGE", "Received signaling message (0 chars)")
                         try {
                             val message = JSONObject(text)
                             when (message.optString("type")) {
@@ -164,10 +184,12 @@ class MirrorService : Service() {
                     }
 
                     override fun onFailure(webSocket: WebSocket, error: Throwable, response: Response?) {
+                        LogStore.log("SIGNALING_ERROR", "WebSocket failure; HTTP ${response?.code}", error)
                         stopSelf()
                     }
                 })
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                LogStore.log("CAPTURE_FATAL", "Unhandled error while initializing capture/WebRTC", error)
                 stopSelf()
             }
         }
@@ -210,6 +232,7 @@ class MirrorService : Service() {
     }
 
     override fun onDestroy() {
+        LogStore.log("SERVICE", "MirrorService onDestroy; cleaning up resources")
         socketOpen = false
         try { socket?.close(1000, "sender stopped") } catch (_: Exception) {}
         try { capturer?.stopCapture(); capturer?.dispose() } catch (_: Exception) {}
